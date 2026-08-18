@@ -19,12 +19,14 @@ LINEAR_MPS = 0.25
 ANGULAR_DPS = 100.0
 
 ACTION_MAP = {
-    "forward": {7: 1.0, 8: 0.0, 9: -1.0},
-    "backward": {7: -1.0, 8: 0.0, 9: 1.0},
-    "strafe_left": {7: -0.15, 8: 1.0, 9: -0.15},
-    "strafe_right": {7: 0.15, 8: -1.0, 9: 0.15},
-    "turn_left": {7: 1.0, 8: 1.0, 9: 1.0},
-    "turn_right": {7: -1.0, 8: -1.0, 9: -1.0},
+    # XLeRobot 2-wheels right bus typically uses wheel IDs 9 and 10.
+    "forward": {9: -1.0, 10: 1.0},
+    "backward": {9: 1.0, 10: -1.0},
+    # Differential base cannot strafe; map to gentle rotations as fallback.
+    "strafe_left": {9: -0.4, 10: -0.4},
+    "strafe_right": {9: 0.4, 10: 0.4},
+    "turn_left": {9: 1.0, 10: 1.0},
+    "turn_right": {9: -1.0, 10: -1.0},
 }
 
 HEAD_SERVO_MAP = {"yaw": 7, "pitch": 8}
@@ -44,7 +46,12 @@ def _pick_non_degree_norm_mode() -> MotorNormMode:
 POSITION_NORM_MODE = _pick_non_degree_norm_mode()
 HEAD_NORM_MODE = MotorNormMode.DEGREES
 HEAD_YAW_LIMIT_DEG = (-120.0, 120.0)
-HEAD_PITCH_LIMIT_DEG = (0.0, 85.0)
+# lerobot DEGREES mode maps a pitch command to a raw tick as raw = deg*4095/360 + mid, where
+# mid = (range_min+range_max)/2 = (1577+2577)/2 = 2077 (calibration my_xlerobot_2wheels, id 8).
+# The calibrated mechanical stop range_max=2577 => (2577-2077)*360/4095 ~= 44 deg command, which
+# is the ~68-deg-below-horizontal point where the head hits the plastic barrier. Cap at 43 for
+# margin so we never drive the servo into the stop.
+HEAD_PITCH_LIMIT_DEG = (0.0, 43.0)
 
 
 def _clamp(value: float, bounds: tuple[float, float]) -> float:
@@ -79,6 +86,41 @@ ARM_SERVO_MAPS = {
 }
 DEFAULT_ARM_POSITION_DIR = "~/.cache/robocrew/positions/"
 DEFAULT_ARM_CALIBRATION_DIR = "~/.cache/robocrew/calibrations/robots/so_follower/"
+LEGACY_LEROBOT_CALIBRATION_DIR = "~/.cache/huggingface/lerobot/calibration/robots/so_follower/"
+
+CALIBRATION_FILE_ALIASES = {
+    "left_arm.json": [
+        "left_arm.json",
+        "follower_arm_left.json",
+    ],
+    "right_arm.json": [
+        "right_arm.json",
+        "follower_arm_right.json",
+    ],
+    "follower_arm_left.json": [
+        "follower_arm_left.json",
+        "left_arm.json",
+    ],
+    "follower_arm_right.json": [
+        "follower_arm_right.json",
+        "right_arm.json",
+    ],
+}
+
+
+def _resolve_calibration_path(file_name: str) -> Path:
+    base_dirs = [
+        Path(DEFAULT_ARM_CALIBRATION_DIR).expanduser(),
+        Path(LEGACY_LEROBOT_CALIBRATION_DIR).expanduser(),
+    ]
+    candidates = CALIBRATION_FILE_ALIASES.get(file_name, [file_name])
+    for base_dir in base_dirs:
+        for candidate in candidates:
+            candidate_path = base_dir / candidate
+            if candidate_path.exists():
+                return candidate_path
+    # If no candidate exists yet, return the requested canonical path.
+    return base_dirs[0] / file_name
 
 
 def _default_calibration(ids: tuple[int, ...]) -> Dict[int, MotorCalibration]:
@@ -112,8 +154,7 @@ def _run_lerobot_calibrate(port: str, calibration_id: str, output_path: Path) ->
         shutil.copy2(generated, output_path)
 
 def _check_calibration_file(file_name: str) -> Path:
-    path = Path(DEFAULT_ARM_CALIBRATION_DIR).expanduser() / file_name
-    return path
+    return _resolve_calibration_path(file_name)
 
 def _load_arm_calibration(
     file_name: str,
@@ -180,13 +221,15 @@ class ServoControler:
                 aid: Motor(aid, "sts3215", POSITION_NORM_MODE)
                 for aid in self._right_arm_ids
             }
+            wheel_motors = {
+                wid: Motor(wid, "sts3215", MotorNormMode.RANGE_M100_100)
+                for wid in self._wheel_ids
+            }
             self.wheel_bus = FeetechMotorsBus(
                 port=right_arm_wheel_usb,
                 motors={
                     **arm_motors,
-                    7: Motor(7, "sts3215", MotorNormMode.RANGE_M100_100),
-                    8: Motor(8, "sts3215", MotorNormMode.RANGE_M100_100),
-                    9: Motor(9, "sts3215", MotorNormMode.RANGE_M100_100),
+                    **wheel_motors,
                 },
                 calibration=right_arm_calibration,
             )
@@ -245,6 +288,7 @@ class ServoControler:
         if duration > 0:
             multipliers = self.action_map[action]
             payload = {wid: int(self.speed * factor) for wid, factor in multipliers.items()}
+            print(f"[wheels] {action} vel={payload} for {duration:.2f}s")
             self.wheel_bus.sync_write("Goal_Velocity", payload)
             time.sleep(duration)
             payload = {wid: 0 for wid in self._wheel_ids}
@@ -268,7 +312,7 @@ class ServoControler:
     def strafe_right(self, meters: float) -> None:
         self._wheels_run("strafe_right", float(meters) / LINEAR_MPS)
 
-    def turn_head_to_vla_position(self, pitch_deg=45) -> str:
+    def turn_head_to_vla_position(self, pitch_deg=43) -> str:
         self.turn_head_pitch(pitch_deg)
         self.turn_head_yaw(0)
         time.sleep(0.9)

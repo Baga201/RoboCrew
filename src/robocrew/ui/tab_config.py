@@ -22,10 +22,11 @@ def render_device_list():
                     
             with col_d:
                 if st.button("🗑️", key=f"del_{al}", use_container_width=True):
-                    if save_udev_rules("".join([l for l in lines if f'SYMLINK+="{al}"' not in l]))[0]: 
+                    ok, msg = save_udev_rules("".join([l for l in lines if f'SYMLINK+="{al}"' not in l]))
+                    if ok:
                         st.rerun()
-                    else: 
-                        st.error("Failed to delete.")
+                    else:
+                        st.error(msg or "Failed to delete.")
     else: 
         st.info("No udev rules file found yet.")
 
@@ -79,13 +80,15 @@ def render_config_tab():
                         if os.path.exists(RULES_FILE):
                             with open(RULES_FILE, "r") as f: lines = f.readlines()
                         final = [l for l in lines if f'SYMLINK+="{st.session_state.target}"' not in l] + [rule + "\n"]
-                        
-                        if save_udev_rules("".join(final))[0]:
+
+                        ok, msg = save_udev_rules("".join(final))
+                        if ok:
                             st.session_state.step = 0
                             st.success("Saved!")
                             st.rerun()
-                        else: 
-                            st.error("Failed to save rule.")
+                        else:
+                            st.error(msg or "Failed to save rule.")
+                            st.code(msg.split("\n\n", 1)[1] if "\n\n" in msg else msg, language="bash")
             with col2:
                 if st.button("Cancel Wizard", type="secondary", use_container_width=True, key="cancel_step2"):
                     st.session_state.step = 0

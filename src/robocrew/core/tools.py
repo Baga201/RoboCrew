@@ -54,11 +54,16 @@ def create_say(sound_receiver=None):
     return say
 
 
-def create_execute_subtask(executor):
+def create_execute_subtask(executor, max_steps: int = 30, max_idle_steps: int = 3):
     """
     Factory function to create the 'execute_subtask' tool for the Planner agent.
     Takes a controller LLMAgent instance and returns a tool that delegates
     subtasks to it, blocking until the controller finishes.
+
+    max_steps: hard cap on controller loop iterations per subtask so a controller
+        that never calls finish_task cannot loop (and burn tokens) forever.
+    max_idle_steps: bail out early after this many consecutive turns where the
+        controller replied with no tool call (pure narration = no progress).
     """
     @tool
     def execute_subtask(reasoning: str, subtask: str) -> str:
@@ -70,7 +75,22 @@ def create_execute_subtask(executor):
         Blocks until the controller finishes. Returns a completion report."""
         executor.task = subtask
         result = None
-        while executor.task:
+        idle = 0
+        for _ in range(max_steps):
+            if not executor.task:
+                break
             result = executor.main_loop_content()
+            ai = next((m for m in reversed(executor.message_history) if m.type == "ai"), None)
+            if ai is not None and not getattr(ai, "tool_calls", []):
+                idle += 1
+                if idle >= max_idle_steps:
+                    break
+            else:
+                idle = 0
+        if executor.task:
+            # Hit the step/idle limit without finish_task; end the subtask cleanly.
+            executor.task = None
+            note = "[Controller stopped after reaching the step/idle limit without finishing.]"
+            result = f"{result}\n{note}" if result else note
         return result
     return execute_subtask

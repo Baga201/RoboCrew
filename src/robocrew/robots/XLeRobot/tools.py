@@ -10,6 +10,7 @@ from lerobot.async_inference.robot_client import RobotClient
 from lerobot.async_inference.configs import RobotClientConfig
 from lerobot.robots.so_follower.config_so_follower import SOFollowerConfig
 from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
+from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig
 from lerobot.motors import Motor, MotorNormMode
 from lerobot.motors.feetech import FeetechMotorsBus
 from robocrew.robots.XLeRobot.groot_client import PolicyClient
@@ -93,6 +94,61 @@ def create_strafe_right(servo_controller, sound_receiver=None):
         return f"Strafed right by {distance} meters."
 
     return strafe_right
+
+
+def create_approach_target(servo_controller, main_camera, sound_receiver=None,
+                           stop_distance_cm=25.0, max_step_m=0.4):
+    @tool
+    @stop_listening_during_tool_execution(sound_receiver)
+    def approach_target() -> str:
+        """Drive straight toward whatever is centered directly ahead, using the depth camera
+        to move the EXACT distance needed and stop about 25 cm before it. Use this instead of
+        guessing move_forward distances when the target is centered ahead. Works only in
+        NORMAL mode (head looking forward).
+        IMPORTANT: this drives PERFECTLY STRAIGHT and does NOT correct a left/right offset. If the
+        target is not already in the middle third of the image, turn_left/turn_right to FACE it
+        first - otherwise you will drive straight past it (the base cannot move sideways)."""
+        measure = getattr(main_camera, "measure_distance_cm", None)
+        if measure is None:
+            return "No depth camera available; use small move_forward steps instead."
+        # Only refuse for a CLEARLY precision-level tilt. Normal mode reads ~20 deg, precision
+        # ~41 deg (measured), so 40 separates them without blocking legitimate normal driving.
+        imu_pitch = getattr(main_camera, "imu_pitch_deg", None)
+        pitch_now = None
+        if imu_pitch is not None:
+            imu_res = imu_pitch(samples=3)
+            if imu_res is not None:
+                pitch_now = imu_res[0]
+        print(f"[approach_target] head IMU pitch={pitch_now}")
+        if pitch_now is not None and pitch_now > 40:
+            return ("Head is tilted down for precision (not NORMAL mode), so a forward depth-drive "
+                    "is unsafe. Use go_to_normal_mode first, or manipulate from precision mode.")
+        dist_cm = measure()
+        print(f"[approach_target] measured distance ahead = {dist_cm} cm")
+        if dist_cm is None:
+            return ("No valid depth reading ahead (surface too close/far/reflective, or the head "
+                    "is tilted down in precision mode). Use small move_forward steps instead.")
+        travel_m = max(0.0, (dist_cm - stop_distance_cm) / 100.0)
+        if travel_m <= 0.02:
+            return (f"Object is ~{dist_cm:.0f} cm ahead - already within {stop_distance_cm:.0f} cm. "
+                    "Did not move; switch to precision mode to manipulate.")
+        step = min(travel_m, max_step_m)  # cap per call; re-measure between calls (open-loop base)
+        print(f"[approach_target] driving forward {step:.2f} m")
+        servo_controller.go_forward(step)
+        new_dist = measure()
+        new_txt = f"{new_dist:.0f} cm" if new_dist is not None else "unknown"
+        # Stall guard: if the distance barely dropped despite a real step, the depth is almost
+        # certainly measuring the wall/bench BEHIND a low object (or the base is blocked). Do
+        # NOT keep ramming forward - tell the model to switch to precision mode.
+        if new_dist is not None and (dist_cm - new_dist) < 0.4 * (step * 100.0):
+            return (f"Moved {step:.2f} m but distance ahead barely changed ({dist_cm:.0f} -> "
+                    f"{new_txt}). The depth is likely the wall/bench BEHIND a low object, or you "
+                    f"are blocked. STOP driving forward: switch to precision mode to manipulate, "
+                    f"or move_backward and re-aim.")
+        return (f"Object was ~{dist_cm:.0f} cm ahead; moved {step:.2f} m forward. "
+                f"Distance ahead now: {new_txt}.")
+
+    return approach_target
 
 def create_go_to_precision_mode(servo_controller):
     @tool
@@ -198,13 +254,31 @@ def create_vla_single_arm_manipulation(
 
     configured_cameras = {}
     for cam_name, cam_settings in camera_config.items():
-        # Unpack the dictionary settings directly into the Config class
-        configured_cameras[cam_name] = OpenCVCameraConfig(
-            index_or_path=cam_settings["index_or_path"],
-            width=cam_settings.get("width", 640),
-            height=cam_settings.get("height", 480),
-            fps=cam_settings.get("fps", 30)
-        )
+        # Branch on lerobot camera "type" (defaults to opencv for backward compat).
+        # RealSense is addressed by serial number (lerobot's recommended approach),
+        # so it uses RealSenseCameraConfig instead of OpenCVCameraConfig.
+        cam_type = cam_settings.get("type", "opencv")
+        if cam_type == "intelrealsense":
+            configured_cameras[cam_name] = RealSenseCameraConfig(
+                serial_number_or_name=str(
+                    cam_settings.get("serial_number_or_name")
+                    or cam_settings.get("index_or_path")
+                ),
+                width=cam_settings.get("width", 640),
+                height=cam_settings.get("height", 480),
+                fps=cam_settings.get("fps", 30),
+                # RGB-only by default to match the current RGB-trained ACT policy;
+                # set use_depth=True only when deploying a policy trained with depth.
+                use_depth=cam_settings.get("use_depth", False),
+            )
+        else:
+            # Unpack the dictionary settings directly into the Config class
+            configured_cameras[cam_name] = OpenCVCameraConfig(
+                index_or_path=cam_settings["index_or_path"],
+                width=cam_settings.get("width", 640),
+                height=cam_settings.get("height", 480),
+                fps=cam_settings.get("fps", 30)
+            )
 
     robot_config = SOFollowerConfig(
         port=arm_port,
@@ -266,13 +340,13 @@ def create_vla_single_arm_manipulation(
         client = None
         try:
 
-            if not load_on_startup:
-                client = RobotClient(cfg)
-            else:
-                client = preloaded_client
-                client.robot.connect()
-
-            # Use a fresh RobotClient per invocation so worker threads can be stopped cleanly.
+            # Create a single fresh RobotClient per invocation. RobotClient.__init__ calls
+            # robot.connect() (which opens /dev/camera_center) and never disconnects it, so
+            # creating it more than once back-to-back left the first instance holding the
+            # camera and made the second fail with:
+            #   ConnectionError: Failed to open OpenCVCamera(/dev/camera_center)
+            # The startup warm-up (load_on_startup) already loaded the policy weights on the
+            # server, so a single fresh client is all that's needed here.
             client = RobotClient(cfg)
 
             if not client.start():
@@ -286,28 +360,19 @@ def create_vla_single_arm_manipulation(
                 pass
         
         finally:
-
-            #if client and client.robot.is_connected:
-            if not load_on_startup and client:
-                client.stop()
-            # Re-open main camera for agent use. 
-            time.sleep(1)
-            main_camera_object.reopen()
-            # set head back to precize mode
-            servo_controler.turn_head_to_vla_position(50)
-
+            # Tear down the client guarded: the shutdown timer (_shutdown_robot_client) may have
+            # already stopped/disconnected the robot, so a second stop must not crash the app.
             if client:
                 try:
                     client.stop()
                 except Exception:
                     pass
-            # Re-open main camera for agent use. 
+            # Re-open main camera for agent use, return head to precision framing, rest the arms.
             time.sleep(1)
             main_camera_object.reopen()
             time.sleep(0.3)
-            # set head back to precize mode
             servo_controler.turn_head_to_vla_position(50)
-            servo_controler.set_saved_position("default", arm_side="both")  # optionally set a default position for both arms after manipulation
+            servo_controler.set_saved_position("default", arm_side="both")
 
         
         return "Arm manipulation done"

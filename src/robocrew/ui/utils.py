@@ -17,24 +17,43 @@ def get_local_ip():
         return "127.0.0.1"
 
 def save_udev_rules(new_content):
+    """Write the robocrew udev rules. Returns ``(ok, message)``.
+
+    Writes directly when the rules dir/file is writable; otherwise tries
+    non-interactive sudo; if that also fails (no passwordless sudo) the content is
+    staged to a temp file and a copy-paste command is returned so the user can apply
+    it manually in a terminal.
+    """
     try:
-        if os.access(os.path.dirname(RULES_FILE), os.W_OK):
+        dir_ok = os.access(os.path.dirname(RULES_FILE), os.W_OK)
+        file_ok = (not os.path.exists(RULES_FILE)) or os.access(RULES_FILE, os.W_OK)
+        if dir_ok and file_ok:
             with open(RULES_FILE, "w") as f:
                 f.write(new_content)
             subprocess.run(["udevadm", "control", "--reload-rules"], check=False)
             subprocess.run(["udevadm", "trigger"], check=False)
-            return True, ""
-        else:
-            import tempfile
-            with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
-                tmp.write(new_content)
-                tmp_name = tmp.name
-            res = subprocess.run(["sudo", "-n", "cp", tmp_name, RULES_FILE], capture_output=True, text=True)
-            if res.returncode == 0:
-                subprocess.run(["sudo", "-n", "udevadm", "control", "--reload-rules"])
-                subprocess.run(["sudo", "-n", "udevadm", "trigger"])
-                return True, ""
-            return False, res.stderr
+            return True, "Saved."
+
+        # Need root. Stage the content first so the user can apply it either way.
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix="-99-robocrew.rules") as tmp:
+            tmp.write(new_content)
+            tmp_name = tmp.name
+
+        # Try non-interactive sudo (works only if passwordless sudo is configured).
+        res = subprocess.run(["sudo", "-n", "cp", tmp_name, RULES_FILE], capture_output=True, text=True)
+        if res.returncode == 0:
+            subprocess.run(["sudo", "-n", "udevadm", "control", "--reload-rules"])
+            subprocess.run(["sudo", "-n", "udevadm", "trigger"])
+            return True, "Saved (via sudo)."
+
+        cmd = (f"sudo cp {tmp_name} {RULES_FILE} && "
+               f"sudo udevadm control --reload-rules && sudo udevadm trigger")
+        msg = (f"Cannot write {RULES_FILE} without root, and passwordless sudo is not set up. "
+               f"The new rules were staged to {tmp_name}. Run this once in a terminal to apply:\n\n{cmd}")
+        return False, msg
+    except PermissionError as e:
+        return False, f"Permission denied writing {RULES_FILE}: {e}"
     except Exception as e:
         return False, str(e)
 
